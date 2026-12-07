@@ -142,8 +142,32 @@ def cmd_test(title="Kiểm tra thông báo", message="Hệ thống thông báo h
 
     res = subprocess.run(cmd)
     if res.returncode == 0:
-        print("[OK] Da gui thong bao thanh cong.")
+        print(ssh_test_outcome() or "[OK] Da gui thong bao thanh cong.")
     return res.returncode
+
+
+def ssh_test_outcome():
+    """Explain where a test from an SSH login went; None outside SSH."""
+    relay = load_relay_module()
+    if relay is None or not relay.in_ssh_session():
+        return None
+    for endpoint in relay.load_client_endpoints():
+        reply = relay.ping(endpoint["port"], endpoint["token"])
+        if reply and reply.get("ok"):
+            return f"[OK] Đã gửi thông báo về {endpoint['client']} qua SSH relay."
+    # X11 forwarding and the remote_display opt-in still show it as before.
+    display = os.environ.get("DISPLAY", "")
+    if not IS_WINDOWS and display and not display.startswith((":", "/")):
+        return None
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as config_file:
+            ssh_config = json.load(config_file).get("ssh", {})
+        if isinstance(ssh_config, dict) and ssh_config.get("remote_display") is True:
+            return None
+    except (OSError, ValueError, AttributeError):
+        pass
+    return ("Đang trong phiên SSH nhưng chưa kết nối được relay, nên thông báo không hiện ở máy nào. "
+            "Xem 'anoti relay status'.")
 
 
 def cmd_status():
@@ -645,6 +669,318 @@ def cmd_setup_hooks():
     return 0
 
 
+def load_relay_module():
+    """Import the shared relay module from the installed engine directory."""
+    try:
+        from notifier_backends import relay
+        return relay
+    except ImportError:
+        pass
+    candidates = [Path(os.path.realpath(__file__)).parent, get_notifier_path().parent, LOCAL_BIN,
+                  Path("/usr/share/ai-agent-desktop-notifier/bin")]
+    repo = get_repo_dir()
+    if repo:
+        candidates.append(repo / "bin")
+    for candidate in candidates:
+        if (candidate / "notifier_backends" / "relay.py").exists():
+            sys.path.insert(0, str(candidate))
+            try:
+                from notifier_backends import relay
+                return relay
+            except ImportError:
+                sys.path.remove(str(candidate))
+    return None
+
+
+def _require_relay():
+    relay = load_relay_module()
+    if relay is None:
+        print("Không tìm thấy module relay (notifier_backends/relay.py). Chạy 'anoti install' để cài lại.",
+              file=sys.stderr)
+    return relay
+
+
+def _engine_prefix(engine):
+    return [str(engine)] if engine.suffix.lower() == ".exe" else [sys.executable, str(engine)]
+
+
+def relay_start(relay, quiet=False):
+    config = relay.load_server_config(create=True)
+    running = relay.is_running(config)
+    if running:
+        if not quiet:
+            print(f"SSH relay đang chạy (PID {running.get('pid')}, cổng {config['port']}).")
+        return 0
+    engine = get_notifier_path()
+    if not engine.exists():
+        print(f"Engine thông báo không tồn tại tại {engine}.", file=sys.stderr)
+        return 1
+    try:
+        relay.spawn_detached(relay.relay_command(engine))
+    except OSError as exc:
+        print(f"Không khởi động được SSH relay: {exc}", file=sys.stderr)
+        return 1
+    running = relay.wait_until(lambda: relay.is_running(config), timeout=4.0)
+    if not running:
+        print(f"SSH relay không phản hồi trên 127.0.0.1:{config['port']}. Chạy 'anoti relay run' để xem lỗi.",
+              file=sys.stderr)
+        return 1
+    if not quiet:
+        print(f"Đã khởi động SSH relay (PID {running.get('pid')}, cổng {config['port']}).")
+    return 0
+
+
+def relay_stop(relay, quiet=False):
+    config = relay.load_server_config()
+    running = relay.is_running(config) if config else None
+    if not running:
+        if not quiet:
+            print("SSH relay không chạy.")
+        return 0
+    relay.request_shutdown(config["port"], config["token"])
+    stopped = relay.wait_until(lambda: not relay.is_running(config), timeout=3.0)
+    if not stopped:
+        pid = int(running.get("pid") or 0)
+        if pid > 1:
+            try:
+                import signal
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        stopped = relay.wait_until(lambda: not relay.is_running(config), timeout=2.0)
+    if not stopped:
+        print("Không dừng được SSH relay.", file=sys.stderr)
+        return 1
+    if not quiet:
+        print("Đã dừng SSH relay.")
+    return 0
+
+
+def relay_status(relay):
+    config = relay.load_server_config()
+    print("Máy này nhận thông báo từ host SSH:")
+    if not config:
+        print("  chưa thiết lập (chạy 'anoti ssh-setup <host>')")
+    else:
+        running = relay.is_running(config)
+        state = f"đang chạy (PID {running.get('pid')})" if running else "đã dừng"
+        print(f"  relay: {state}, cổng 127.0.0.1:{config['port']}")
+        print(f"  tự khởi động: {'bật' if relay.autostart_enabled() else 'tắt'}")
+    hosts = relay.list_ssh_blocks(relay.read_ssh_config())
+    print(f"  host đã thiết lập: {', '.join(hosts) if hosts else 'không có'}")
+
+    endpoints = relay.load_client_endpoints()
+    print("Máy này chuyển thông báo về máy SSH:")
+    print(f"  đang trong phiên SSH: {'có' if relay.in_ssh_session() else 'không'}")
+    if not endpoints:
+        print("  relay đã đăng ký: không có")
+    for endpoint in endpoints:
+        reply = relay.ping(endpoint["port"], endpoint["token"])
+        if reply and reply.get("ok"):
+            state = "kết nối được"
+        elif reply:
+            state = f"bị từ chối ({reply.get('error')})"
+        else:
+            state = "không kết nối được (chưa có tunnel)"
+        print(f"  {endpoint['client']} qua cổng {endpoint['port']}: {state}")
+    return 0
+
+
+def relay_register(relay, unregister=False):
+    """Store or drop a client endpoint sent by 'anoti ssh-setup' over ssh stdin."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        if unregister:
+            removed = relay.unregister_client_endpoint(payload.get("client"))
+            print(f"anoti relay: đã gỡ {removed} relay.")
+            return 0
+        client = relay.register_client_endpoint(payload.get("port"), payload.get("token"),
+                                                payload.get("client"), payload.get("label") or "")
+    except (OSError, ValueError) as exc:
+        print(f"anoti relay: dữ liệu không hợp lệ: {exc}", file=sys.stderr)
+        return 1
+    print(f"anoti relay: đã lưu relay cho {client}.")
+    return 0
+
+
+def relay_purge(relay):
+    """Remove every local relay artifact; used by the uninstall scripts."""
+    relay_stop(relay, quiet=True)
+    relay.remove_autostart()
+    text = relay.read_ssh_config()
+    new_text, removed = relay.remove_ssh_blocks(text)
+    if removed:
+        backup = relay.write_ssh_config(new_text)
+        print(f"Đã gỡ {removed} khối anoti khỏi ~/.ssh/config (bản sao: {backup}).")
+    relay.remove_server_config()
+    relay.remove_client_config()
+    print("Đã gỡ SSH relay.")
+    return 0
+
+
+def cmd_relay(argv):
+    parser = argparse.ArgumentParser(
+        prog="anoti relay",
+        description="Quản lý SSH relay: hiện thông báo của agent trên host SSH ở máy đang SSH.",
+    )
+    parser.add_argument("action", nargs="?", default="status",
+                        choices=["status", "start", "stop", "restart", "run", "register", "unregister", "purge"])
+    args = parser.parse_args(argv)
+    relay = _require_relay()
+    if relay is None:
+        return 1
+    if args.action == "status":
+        return relay_status(relay)
+    if args.action == "start":
+        return relay_start(relay)
+    if args.action == "stop":
+        return relay_stop(relay)
+    if args.action == "restart":
+        # Used after updates: only bring the relay back if it was in use.
+        was_running = relay.is_running()
+        code = relay_stop(relay, quiet=True)
+        if code == 0 and (was_running or relay.autostart_enabled()):
+            return relay_start(relay)
+        return code
+    if args.action == "run":
+        relay.load_server_config(create=True)
+        engine = get_notifier_path()
+        return subprocess.call(_engine_prefix(engine) + ["--relay-serve"])
+    if args.action in ("register", "unregister"):
+        return relay_register(relay, unregister=args.action == "unregister")
+    return relay_purge(relay)
+
+
+def run_remote_anoti(relay, target, action, payload):
+    """Run 'anoti relay <action>' on the host with the payload on stdin."""
+    import shutil
+    if not shutil.which("ssh"):
+        return 1, "không tìm thấy lệnh ssh"
+    base = ["ssh", "-T", "-o", "ClearAllForwardings=yes", target]
+    last = ""
+    for remote in (relay.remote_anoti_command(action), f"anoti relay {action}"):
+        try:
+            result = subprocess.run(base + [remote], input=payload, text=True,
+                                    capture_output=True, timeout=90)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 1, str(exc)
+        output = (result.stderr or result.stdout or "").strip()
+        if result.returncode == 0:
+            return 0, (result.stdout or "").strip()
+        last = output
+        # Only a non-POSIX shell (Windows) needs the plain command.
+        if "not recognized" not in output:
+            break
+    if "invalid choice" in last and "relay" in last:
+        last = "anoti trên host là bản cũ, hãy cập nhật anoti trên host rồi chạy lại"
+    elif "anoti not found" in last:
+        last = "host chưa cài anoti"
+    return 1, last
+
+
+def ssh_resolved_config(target):
+    import shutil
+    if not shutil.which("ssh"):
+        return {}
+    try:
+        result = subprocess.run(["ssh", "-G", target], text=True, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return load_relay_module().parse_ssh_g_output(result.stdout) if result.returncode == 0 else {}
+
+
+def cmd_ssh_setup(argv):
+    parser = argparse.ArgumentParser(
+        prog="anoti ssh-setup",
+        description="Thiết lập để thông báo của agent chạy trên host SSH hiện ở máy này.",
+    )
+    parser.add_argument("target", help="Host như khi gõ ssh, ví dụ myserver hoặc user@myserver.")
+    parser.add_argument("--remove", action="store_true", help="Gỡ thiết lập của host này.")
+    parser.add_argument("--port", type=int, default=0, help="Cổng loopback cho relay (mặc định 47821).")
+    parser.add_argument("--skip-remote", action="store_true",
+                        help="Không kết nối tới host để lưu hoặc gỡ token relay.")
+    args = parser.parse_args(argv)
+
+    relay = _require_relay()
+    if relay is None:
+        return 1
+    try:
+        _user, host = relay.parse_ssh_target(args.target)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    import socket
+    client = relay.clean_label(socket.gethostname(), default="client")
+
+    if args.remove:
+        text = relay.read_ssh_config()
+        new_text, removed = relay.remove_ssh_blocks(text, host)
+        if removed:
+            backup = relay.write_ssh_config(new_text)
+            print(f"Đã gỡ RemoteForward của {host} khỏi ~/.ssh/config (bản sao: {backup}).")
+        else:
+            print(f"~/.ssh/config không có thiết lập anoti cho {host}.")
+        if not args.skip_remote:
+            code, detail = run_remote_anoti(relay, args.target, "unregister", json.dumps({"client": client}))
+            print(f"Host {host}: {detail}" if code == 0 else f"Không gỡ được token trên {host}: {detail}")
+        if not relay.list_ssh_blocks(new_text):
+            relay_stop(relay, quiet=True)
+            relay.remove_autostart()
+            print("Không còn host nào dùng relay: đã dừng relay và tắt tự khởi động.")
+        return 0
+
+    config = relay.load_server_config(create=True)
+    if args.port:
+        if not relay.valid_port(args.port):
+            print("Cổng phải nằm trong khoảng 1024-65535.", file=sys.stderr)
+            return 2
+        if args.port != config["port"]:
+            was_running = relay.is_running(config)
+            if was_running:
+                relay_stop(relay, quiet=True)
+            config = relay.save_server_config(args.port, config["token"])
+
+    resolved = ssh_resolved_config(args.target)
+    patterns = []
+    hostname = resolved.get("hostname", "")
+    if hostname and hostname != host:
+        patterns.append(hostname)
+    if resolved.get("exitonforwardfailure") == "yes":
+        print("Cảnh báo: ExitOnForwardFailure=yes; phiên SSH thứ hai tới cùng host sẽ bị ngắt vì cổng đã bận.")
+
+    text = relay.read_ssh_config()
+    block = relay.render_ssh_block(host, patterns, config["port"], config["port"])
+    new_text = relay.upsert_ssh_block(text, host, block)
+    if new_text != text:
+        backup = relay.write_ssh_config(new_text)
+        note = f" (bản sao: {backup})" if backup else ""
+        print(f"Đã thêm RemoteForward 127.0.0.1:{config['port']} cho {host} vào ~/.ssh/config{note}.")
+    else:
+        print(f"~/.ssh/config đã có RemoteForward cho {host}.")
+
+    if not args.skip_remote:
+        payload = json.dumps({"port": config["port"], "token": config["token"], "client": client, "label": host})
+        print(f"Đang lưu token relay trên {host} qua ssh...")
+        code, detail = run_remote_anoti(relay, args.target, "register", payload)
+        if code != 0:
+            print(f"Không lưu được token trên {host}: {detail}", file=sys.stderr)
+            print("Hãy cài hoặc cập nhật anoti trên host rồi chạy lại lệnh này.", file=sys.stderr)
+            return 1
+        print(f"Host {host}: {detail}")
+
+    location = relay.install_autostart(relay.relay_command(get_notifier_path()))
+    print(f"Đã bật tự khởi động relay: {location}")
+    code = relay_start(relay)
+    if code != 0:
+        return code
+    print("")
+    print(f"Xong. Đóng rồi mở lại mọi kết nối SSH tới {host} (cả Zed, VS Code Remote) để tunnel có hiệu lực.")
+    print(f"Kiểm tra trên {host} trong phiên SSH mới: anoti relay status")
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
     if argv and argv[0] in ("update", "up"):
@@ -667,6 +1003,10 @@ def main():
         sys.exit(cmd_status())
     elif argv and argv[0] in ("config", "cfg"):
         sys.exit(cmd_config())
+    elif argv and argv[0] == "relay":
+        sys.exit(cmd_relay(argv[1:]))
+    elif argv and argv[0] == "ssh-setup":
+        sys.exit(cmd_ssh_setup(argv[1:]))
 
     parser = argparse.ArgumentParser(
         prog="anoti",
@@ -798,6 +1138,8 @@ def main():
     print("   anoti --enable     # Bật lại toàn bộ thông báo")
     print("   anoti --toggle     # Đảo trạng thái bật/tắt")
     print("   anoti status       # Kiem tra trang thai tich hop")
+    print("   anoti ssh-setup H  # Hiện thông báo của agent trên host SSH H ở máy này")
+    print("   anoti relay status # Kiểm tra SSH relay")
     print("   anoti uninstall    # Go cai dat va khoi phuc cau hinh")
     print("   anoti --help       # Xem danh sach tuy chon\n")
 

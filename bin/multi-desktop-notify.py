@@ -85,6 +85,15 @@ FOCUS_MAX_ENTRIES = 64
 FOCUS_MAX_AGE = 86400  # 24 hours
 WINDOW_QUERY_TIMEOUT = 0.75
 
+# The SSH relay must know whether this process had a display of its own
+# before the defaults below point it at this host's desktop.
+ORIGINAL_DISPLAY = os.environ.get("DISPLAY", "")
+
+try:
+    from notifier_backends import relay as ssh_relay
+except Exception:  # keep notifications working if the module is missing
+    ssh_relay = None
+
 # Ensure ~/.local/bin, DISPLAY, and XAUTHORITY are available in background hook processes on Linux
 if not IS_WINDOWS:
     _extra_bins = [
@@ -153,6 +162,122 @@ def is_remote_x11_session(environ=None):
         if not disp.startswith(":"):
             return True
     return False
+
+
+_SSH_CONTEXT = None
+
+
+def current_ssh_context():
+    """SSH identity of this engine run, computed once (tmux may be queried)."""
+    global _SSH_CONTEXT
+    if _SSH_CONTEXT is None:
+        if ssh_relay is None:
+            _SSH_CONTEXT = {"active": False, "connection": "", "source": "none"}
+        else:
+            _SSH_CONTEXT = ssh_relay.ssh_context()
+    return _SSH_CONTEXT
+
+
+def ssh_relay_session():
+    """True when the user reaches this agent over SSH, unless the relay started this engine."""
+    return current_ssh_context()["active"]
+
+
+def ssh_has_forwarded_display(display=None):
+    """X11 forwarding (DISPLAY=localhost:10.0) already draws on the SSH client."""
+    if IS_WINDOWS:
+        return False
+    disp = str(ORIGINAL_DISPLAY if display is None else display).strip().lower()
+    return bool(disp) and not disp.startswith(":") and not disp.startswith("/")
+
+
+def ssh_remote_display_allowed():
+    """Opt-in ("ssh": {"remote_display": true}) for drawing on this host during SSH logins."""
+    config = safe_load_json(CONFIG_FILE, default={})
+    ssh_config = config.get("ssh") if isinstance(config, dict) else None
+    return isinstance(ssh_config, dict) and ssh_config.get("remote_display") is True
+
+
+def ssh_relay_fields(action, args, message=""):
+    if action == "notify":
+        return ssh_relay.forward_fields(
+            app_name=args.app_name,
+            title=args.title,
+            message=message,
+            questions_json=args.questions_json,
+            urgency=args.urgency,
+            event_type=args.event_type,
+            timeout=args.timeout,
+            sound=args.sound,
+            session_id=args.session_id,
+            project_hint=args.project_hint,
+            event_id=args.event_id,
+            auto_dismiss_delay=args.auto_dismiss_delay,
+            dedupe_seconds=args.dedupe_seconds,
+        )
+    return ssh_relay.forward_fields(
+        app_name=args.app_name,
+        session_id=args.session_id,
+        project_hint=args.project_hint,
+    )
+
+
+def route_ssh_session(action, args, message=""):
+    """Decide where an action from an SSH login goes.
+
+    Returns "relayed" when the SSH client's relay accepted it, "local" when
+    this host handles it as before (not an SSH login, X11 forwarding, or the
+    remote_display opt-in), and "skip" when nothing may appear on this host.
+    """
+    if not ssh_relay_session():
+        return "local"
+    context = current_ssh_context()
+    ok, detail = ssh_relay.forward(action, ssh_relay_fields(action, args, message),
+                                   ssh_connection=context["connection"])
+    record_notification_trace("ssh-relay", action=action, ok=ok, detail=detail,
+                              source=context["source"], session=args.session_id)
+    if ok:
+        return "relayed"
+    if ssh_has_forwarded_display() or ssh_remote_display_allowed():
+        return "local"
+    return "skip"
+
+
+def relay_engine_command():
+    """How the relay starts this engine to show a relayed notification."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [PYTHON3, os.path.abspath(__file__)]
+
+
+def run_relay_server():
+    """Serve relayed notifications on 127.0.0.1 until stopped."""
+    if ssh_relay is None:
+        print("Thiếu module notifier_backends.relay.", file=sys.stderr)
+        return 1
+    config = ssh_relay.load_server_config(create=True)
+    try:
+        server = ssh_relay.RelayServer(
+            config["port"],
+            config["token"],
+            relay_engine_command(),
+            log=record_notification_trace,
+        )
+    except OSError as exc:
+        if ssh_relay.is_running(config):
+            print("SSH relay đang chạy.")
+            return 0
+        print(f"Không mở được cổng relay 127.0.0.1:{config['port']}: {exc}", file=sys.stderr)
+        return 1
+    record_notification_trace("relay-start", port=config["port"])
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        record_notification_trace("relay-stop", port=config["port"])
+    return 0
 
 
 def fast_x11_snapshot(max_age=0.12):
@@ -3537,8 +3662,12 @@ def main():
     parser.add_argument("--uninstall", action="store_true", default=False, help="Uninstall notification system and restore backups.")
     parser.add_argument("--install", action="store_true", default=False, help="Install notification system into current user profile.")
     parser.add_argument("--dismiss", action="store_true", default=False, help="Dismiss active popup and remove from queue.")
+    parser.add_argument("--relay-serve", action="store_true", default=False,
+                        help="Run the SSH relay that shows notifications from SSH hosts on this computer.")
 
     args, _ = parser.parse_known_args()
+    global _SSH_CONTEXT
+    _SSH_CONTEXT = None
 
     if args.notifications is not None:
         try:
@@ -3549,8 +3678,13 @@ def main():
         print("Thông báo: " + ("bật" if enabled else "tắt"))
         return
 
+    if args.relay_serve:
+        sys.exit(run_relay_server())
+
     # 0. Dismiss active notification
     if args.dismiss:
+        if args.session_id:
+            route_ssh_session("dismiss", args)
         dismiss_source_notifications(
             session_id=args.session_id,
             window_id=args.window_id,
@@ -3621,6 +3755,13 @@ def main():
 
     # 1. Session capture mode
     if args.capture_session:
+        # Inside an SSH login the active window belongs to the SSH client, so
+        # the client's relay captures it; this host's desktop is unrelated.
+        if ssh_relay_session():
+            if args.session_id and route_ssh_session("capture", args) == "relayed":
+                return
+            if not (ssh_has_forwarded_display() or ssh_remote_display_allowed()):
+                return
         target_wid = ""
         capture_precision = "window"
         c_pid = int(args.caller_pid or 0)
@@ -3703,6 +3844,16 @@ def main():
         record_notification_trace("duplicate-event", app=args.app_name,
                                   session=args.session_id, event_id=args.event_id)
         return
+
+    # Agents running inside an SSH login notify the SSH client, not this host.
+    if not args.from_queue:
+        route = route_ssh_session("notify", args, message)
+        if route == "relayed":
+            return
+        if route == "skip":
+            record_notification_trace("ssh-skipped", app=args.app_name, session=args.session_id)
+            dispatch_webhooks_async(args.app_name, args.title, message)
+            return
 
     # 2. Find the exact target before deduplication so equal messages from
     # different windows remain independent.
