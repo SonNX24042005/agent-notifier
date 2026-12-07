@@ -254,22 +254,40 @@ def cmd_update():
     """Updates AI Agent Desktop Notifier to the latest version."""
     print("[INFO] Dang cap nhat AI Agent Desktop Notifier...")
     repo_dir = get_repo_dir()
+    script_name = "update.ps1" if IS_WINDOWS else "update.sh"
+    update_script = None
+    if repo_dir:
+        for candidate in (repo_dir / "scripts" / script_name, repo_dir / script_name):
+            if candidate.exists():
+                update_script = candidate
+                break
 
     if IS_WINDOWS:
-        if repo_dir and (repo_dir / "update.ps1").exists():
-            update_script = repo_dir / "update.ps1"
+        if update_script:
             res = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", str(update_script)])
             return res.returncode
         print("[ERROR] Khong tim thay update.ps1 cuc bo. Vui long cap nhat tu thu muc repository hoac ban release chinh thuc.")
         return 1
 
-    if repo_dir and (repo_dir / "update.sh").exists():
-        update_script = repo_dir / "update.sh"
+    if update_script:
         res = subprocess.run(["bash", str(update_script)])
         return res.returncode
 
-    print("[ERROR] Khong tim thay update.sh cuc bo. Vui long cap nhat tu thu muc repository hoac ban release chinh thuc.")
-    return 1
+    # Installed copies in ~/.local/bin have no repository next to them:
+    # fetch the latest source and run its updater.
+    import shutil
+    import tempfile
+    if not shutil.which("git"):
+        print("[ERROR] Can 'git' de tai ban moi nhat. Cai git hoac cap nhat tu thu muc repository.")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="anoti-update-") as tmp:
+        src = Path(tmp) / "repo"
+        clone = subprocess.run(["git", "clone", "--depth", "1", REPO_URL, str(src)])
+        if clone.returncode != 0 or not (src / "scripts" / "update.sh").exists():
+            print(f"[ERROR] Khong tai duoc ma nguon tu {REPO_URL}.")
+            return 1
+        res = subprocess.run(["bash", str(src / "scripts" / "update.sh")])
+        return res.returncode
 
 
 def cmd_uninstall():
