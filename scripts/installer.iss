@@ -1,6 +1,6 @@
 ; Inno Setup Script for AI Agent Desktop Notifier (anoti)
 #define MyAppName "AI Agent Desktop Notifier"
-#define MyAppVersion "1.3.1"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "SonNX24042005"
 #define MyAppURL "https://github.com/SonNX24042005/agent-notifier"
 #define MyAppExeName "anoti.exe"

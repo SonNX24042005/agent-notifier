@@ -47,7 +47,7 @@ Cấu hình hook tích hợp được tự động cài đặt trong quá trình
 - **Cách 1: Dùng gói cài đặt `.deb` cho Ubuntu / Debian (khuyến nghị)**:
   Tải gói `.deb` mới nhất từ trang [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) và cài đặt:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.3.1_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.0_all.deb
   anoti setup-hooks
   ```
 

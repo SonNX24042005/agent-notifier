@@ -47,7 +47,7 @@ Hooks are automatically configured during installation or can be refreshed at an
 - **Option 1: Debian / Ubuntu package (recommended)**:
   Download the latest `.deb` package from [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) and install:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.3.1_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.0_all.deb
   anoti setup-hooks
   ```
 
