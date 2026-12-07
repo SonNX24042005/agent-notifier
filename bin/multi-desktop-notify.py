@@ -2048,10 +2048,176 @@ print(result)
     return ""
 
 
+def _read_proc_environ(pid):
+    """Linux: returns the environment of a process owned by this user."""
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep:
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
+
+
+def _get_parent_pid(pid):
+    try:
+        with open(f"/proc/{int(pid)}/stat", "r") as f:
+            content = f.read()
+        return int(content[content.rfind(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _tmux_cmd(socket_path, *args, timeout=1.0):
+    try:
+        res = subprocess.run(
+            ["tmux", "-S", socket_path, *args],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def get_tmux_context(caller_pid):
+    """Linux: describes the tmux pane hosting caller_pid, or None outside tmux.
+
+    Agents started inside tmux descend from the tmux server, not from the
+    terminal window showing them, so the PID tree alone never reaches a window.
+    """
+    if IS_WINDOWS:
+        return None
+    curr = int(caller_pid or 0)
+    visited = set()
+    socket_path = pane = ""
+    while curr > 1 and curr not in visited and len(visited) < 64:
+        visited.add(curr)
+        env = _read_proc_environ(curr)
+        if env.get("TMUX") and env.get("TMUX_PANE"):
+            socket_path = env["TMUX"].split(",", 1)[0]
+            pane = env["TMUX_PANE"]
+            break
+        curr = _get_parent_pid(curr)
+    if not socket_path or not pane or not os.path.exists(socket_path):
+        return None
+    out = _tmux_cmd(socket_path, "display-message", "-p", "-t", pane, "#{session_name}")
+    if out is None or not out.strip():
+        return None
+    session = out.strip()
+    clients = []
+    out = _tmux_cmd(socket_path, "list-clients", "-t", session, "-F", "#{client_pid} #{client_activity}") or ""
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0].isdigit():
+            activity = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            clients.append((int(parts[0]), activity))
+    clients.sort(key=lambda c: c[1], reverse=True)
+    return {"socket": socket_path, "pane": pane, "session": session, "clients": [c[0] for c in clients]}
+
+
+def find_tmux_client_window(tmux_ctx, managed_windows=None):
+    """Linux X11: the window of the most recently active local client attached to the agent's tmux session."""
+    if not tmux_ctx or not tmux_ctx.get("clients"):
+        return ""
+    if managed_windows is None:
+        managed_windows = get_all_managed_windows()
+    for client_pid in tmux_ctx["clients"]:
+        # The terminal hosting the client is its nearest ancestor owning a
+        # window; farther ancestors may be the terminal that launched it.
+        curr, visited = client_pid, set()
+        while curr > 1 and curr not in visited and len(visited) < 64:
+            visited.add(curr)
+            matches = [(wid, name) for wid, name, wpid in managed_windows if wpid == curr]
+            if len(matches) == 1:
+                return matches[0][0]
+            if matches:
+                # One terminal process may own several windows; tmux sets the
+                # title to the session name by default, so use it to break the tie.
+                titled = [wid for wid, name in matches if tmux_ctx["session"].lower() in str(name).lower()]
+                if len(titled) == 1:
+                    return titled[0]
+                break
+            curr = _get_parent_pid(curr)
+    return ""
+
+
+def select_tmux_pane(tmux_ctx):
+    """Shows the agent's pane in its tmux session before focusing the terminal."""
+    if not tmux_ctx:
+        return
+    _tmux_cmd(tmux_ctx["socket"], "select-window", "-t", tmux_ctx["pane"])
+    _tmux_cmd(tmux_ctx["socket"], "select-pane", "-t", tmux_ctx["pane"])
+
+
+def open_terminal_for_tmux(tmux_ctx, wait_timeout=4.0):
+    """Opens a terminal attached to a detached tmux session; returns its window ID or ""."""
+    if not tmux_ctx:
+        return ""
+    select_tmux_pane(tmux_ctx)
+    attach = ["tmux", "-S", tmux_ctx["socket"], "attach-session", "-t", tmux_ctx["session"]]
+    candidates = []
+    preferred = str(os.environ.get("ANOTI_TERMINAL") or "").strip()
+    if preferred:
+        candidates.append([preferred, "-e", *attach])
+    candidates += [
+        ["wezterm", "start", "--always-new-process", "--", *attach],
+        ["gnome-terminal", "--", *attach],
+        ["x-terminal-emulator", "-e", *attach],
+    ]
+    known = {c for c in tmux_ctx.get("clients", [])}
+    for cmd in candidates:
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (OSError, ValueError):
+            continue
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.15)
+            ctx = get_tmux_context_for_session(tmux_ctx)
+            new_clients = [c for c in ctx.get("clients", []) if c not in known] if ctx else []
+            if new_clients:
+                wid = find_tmux_client_window(dict(ctx, clients=new_clients))
+                if wid:
+                    return wid
+        return ""
+    return ""
+
+
+def get_tmux_context_for_session(tmux_ctx):
+    out = _tmux_cmd(tmux_ctx["socket"], "list-clients", "-t", tmux_ctx["session"], "-F", "#{client_pid}") or ""
+    return dict(tmux_ctx, clients=[int(x) for x in out.split() if x.isdigit()])
+
+
 def find_target_window(window_id_arg="", caller_pid=None, project_hint="", caller_tty="", terminal_screen="", session_id=""):
     """Finds the exact window ID for the application (VS Code or Terminal)
     that triggered the notification based on verified identity.
     """
+    # Agents inside tmux: the attached client's terminal is the only correct
+    # window; a cached or explicit window may belong to an earlier attachment.
+    if not IS_WINDOWS and not is_wayland_session() and not is_remote_x11_session():
+        tmux_ctx = get_tmux_context(caller_pid)
+        if tmux_ctx:
+            wid = find_tmux_client_window(tmux_ctx)
+            if wid and session_id:
+                save_session_window(session_id, wid, project_hint, int(caller_pid or 0), precision="window")
+            return wid
+
     # A live console ownership chain identifies the exact Terminal window even
     # when its shared UI process is not an ancestor of a delegated cmd.exe.
     console_wid = find_windows_console_window(caller_pid)
@@ -2669,6 +2835,29 @@ def focus_target_window_async_task(target_window_id="", caller_pid=0, project_hi
 def focus_notification_target(target_window_id="", caller_pid=0, project_hint="", session_id="", allow_gdk=False, app_hint=""):
     """Focuses through the Wayland adapter first, then resolves an X11 fallback."""
     resolved_target = target_window_id
+
+    if not IS_WINDOWS and not is_wayland_session() and not is_remote_x11_session():
+        tmux_ctx = get_tmux_context(caller_pid)
+        if tmux_ctx:
+            wid = find_tmux_client_window(tmux_ctx)
+            if wid:
+                select_tmux_pane(tmux_ctx)
+            else:
+                # Detached session: reattach it in a new terminal window.
+                wid = open_terminal_for_tmux(tmux_ctx)
+            if not wid:
+                return "", False
+            if session_id:
+                save_session_window(session_id, wid, project_hint, int(caller_pid or 0), precision="window")
+            focused = focus_target_window(
+                wid,
+                caller_pid=caller_pid,
+                project_hint=project_hint,
+                session_id=session_id,
+                app_hint=app_hint,
+                allow_gdk=allow_gdk,
+            )
+            return wid, focused
 
     if is_wayland_session():
         focused = focus_target_window(
