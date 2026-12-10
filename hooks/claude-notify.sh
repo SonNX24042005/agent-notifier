@@ -65,6 +65,18 @@ resolve_caller_pid() {
             return 0
         fi
     fi
+    # $PPID is a short-lived shell that exits with this hook, so the detached
+    # notifier cannot trace it to a window later. Use the claude process instead.
+    local cur="$fallback_pid" comm depth=0
+    while [ "$depth" -lt 8 ] && [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do
+        comm="$(ps -o comm= -p "$cur" 2>/dev/null | tr -d ' ')"
+        if [ "${comm##*/}" = "claude" ]; then
+            printf '%s' "$cur"
+            return 0
+        fi
+        cur="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ')"
+        depth=$((depth + 1))
+    done
     printf '%s' "$fallback_pid"
 }
 
