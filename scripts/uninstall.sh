@@ -11,6 +11,13 @@ GEMINI_HOOKS="$USER_HOME/.gemini/hooks"
 GNOME_EXTENSION_UUID="ai-agent-desktop-notifier@sonnx24042005"
 GNOME_EXTENSION_DIR="$USER_HOME/.local/share/gnome-shell/extensions/$GNOME_EXTENSION_UUID"
 
+echo "=== 0. Removing SSH relay ==="
+# Stops the relay, removes its autostart entry, the anoti blocks in
+# ~/.ssh/config (after a backup) and the relay token files.
+if [ -f "$LOCAL_BIN/anoti" ]; then
+    python3 "$LOCAL_BIN/anoti" relay purge || true
+fi
+
 echo "=== 1. Restoring configuration backups & removing hooks ==="
 if [ -f "$CODEX_DIR/notify.py" ]; then
     python3 "$CODEX_DIR/notify.py" --restore-tui || true

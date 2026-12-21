@@ -332,6 +332,9 @@ EOF
 
 python3 "$CODEX_DIR/notify.py" --configure-tui || echo "Warning: Configure Codex tui.notifications manually to avoid duplicate terminal notifications."
 
+# Restart the SSH relay so it runs the new engine; does nothing when unused.
+python3 "$LOCAL_BIN/anoti" relay restart >/dev/null 2>&1 || true
+
 echo "=== 5. Installation Complete! ==="
 echo "Testing desktop notification on all screens..."
 "$LOCAL_BIN/multi-desktop-notify.py" \

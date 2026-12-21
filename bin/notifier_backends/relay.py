@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import socketserver
 import stat
@@ -35,6 +36,16 @@ CONNECT_TIMEOUT = 1.5
 IO_TIMEOUT = 3.0
 NO_RELAY_ENV = "AI_AGENT_NOTIFIER_NO_RELAY"
 SSH_SESSION_ENV = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+# The relay outlives the desktop session that started it: a logout, or a switch
+# between X11 and Wayland, leaves it holding a display that no longer exists.
+# Engines it starts are given the display of the session running now instead.
+SESSION_DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+                       "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP")
+DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY")
+SHOW_ENVIRONMENT_TIMEOUT = 2.0
+X11_SOCKET_DIR = "/tmp/.X11-unix"
+X11_TCP_PORT_BASE = 6000
+DISPLAY_PROBE_TIMEOUT = 0.3
 FORWARDED_ACTIONS = ("notify", "dismiss", "capture")
 URGENCIES = ("low", "normal", "critical")
 EVENT_TYPES = ("question", "permission", "complete", "info", "")
@@ -389,13 +400,171 @@ def parse_ssh_connection(value):
     }
 
 
+def _environment_value(text):
+    """Undo the quoting systemd uses for the values that need it."""
+    value = text.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        try:
+            parts = shlex.split(value)
+        except ValueError:
+            return value
+        if parts:
+            return parts[0]
+    return value
+
+
+def systemd_session_environment(environ=None, run=None):
+    """Display variables the desktop session imported into its systemd user manager."""
+    if IS_WINDOWS:
+        return {}
+    runner = run or (lambda command: subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=SHOW_ENVIRONMENT_TIMEOUT, check=False))
+    try:
+        result = runner(["systemctl", "--user", "show-environment"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    if getattr(result, "returncode", 1) != 0:
+        return {}
+    output = getattr(result, "stdout", "") or ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    found = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in SESSION_DISPLAY_ENV:
+            found[key.strip()] = _environment_value(value)
+    return found
+
+
+def socket_session_environment(environ=None, runtime_dir=None, x11_dir=X11_SOCKET_DIR):
+    """Display sockets open on this machine, for desktops without a systemd user manager."""
+    if IS_WINDOWS:
+        return {}
+    env = os.environ if environ is None else environ
+    found = {}
+    runtime = runtime_dir or env.get("XDG_RUNTIME_DIR") or ""
+    current = str(env.get("WAYLAND_DISPLAY") or "")
+    if runtime and os.path.isdir(runtime):
+        if current and os.path.exists(os.path.join(runtime, current)):
+            found["WAYLAND_DISPLAY"] = current
+        else:
+            sockets = sorted(name for name in os.listdir(runtime)
+                             if name.startswith("wayland-") and not name.endswith(".lock"))
+            if sockets:
+                found["WAYLAND_DISPLAY"] = sockets[0]
+    display = str(env.get("DISPLAY") or "")
+    number = display[1:].split(".")[0] if display.startswith(":") else ""
+    if number.isdigit() and os.path.exists(os.path.join(x11_dir, "X" + number)):
+        found["DISPLAY"] = display
+    elif os.path.isdir(x11_dir):
+        numbers = sorted(int(name[1:]) for name in os.listdir(x11_dir)
+                         if name.startswith("X") and name[1:].isdigit())
+        if numbers:
+            found["DISPLAY"] = ":%d" % numbers[0]
+    return found
+
+
+def live_session_environment(environ=None, lookups=None):
+    """Display variables of the desktop session running now; empty when none is found."""
+    if IS_WINDOWS:
+        return {}
+    for lookup in (lookups or (systemd_session_environment, socket_session_environment)):
+        try:
+            found = lookup(environ) or {}
+        except Exception:
+            found = {}
+        if any(found.get(key) for key in DISPLAY_ENV):
+            return found
+    return {}
+
+
+def refresh_display_environment(env, lookup=None):
+    """Point one environment at the display of the desktop session running now.
+
+    Without it an engine inherits a display that died with an earlier session,
+    cannot open a window and can only fall back to a plain system notification.
+    """
+    if IS_WINDOWS:
+        return env
+    live = (lookup or live_session_environment)(env) or {}
+    if not any(live.get(key) for key in DISPLAY_ENV):
+        return env
+    for key in SESSION_DISPLAY_ENV:
+        value = live.get(key)
+        if value:
+            env[key] = value
+        elif key in DISPLAY_ENV:
+            env.pop(key, None)
+    return env
+
+
+def tcp_x11_display(display):
+    """(host, port) of an X11 display reached over TCP, such as localhost:10.0.
+
+    Returns None for local socket displays (":0", "unix:0"), path displays and
+    values that are not X11 displays.
+    """
+    value = str(display or "").strip()
+    if not value or value.startswith(":") or value.startswith("/"):
+        return None
+    host, sep, rest = value.rpartition(":")
+    number = rest.split(".", 1)[0]
+    if not sep or not host or host == "unix" or not number.isdigit():
+        return None
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host, X11_TCP_PORT_BASE + int(number)
+
+
+def x11_display_reachable(display, connect=None, timeout=DISPLAY_PROBE_TIMEOUT):
+    """Whether a TCP X11 display still accepts connections; None when not one.
+
+    sshd listens on localhost:6010 only while the login with X11 forwarding
+    lasts, but processes started in it, such as an agent in a tmux pane,
+    keep DISPLAY=localhost:10.0 after the login ends.
+    """
+    if IS_WINDOWS:
+        return None
+    target = tcp_x11_display(display)
+    if target is None:
+        return None
+    connect = connect or socket.create_connection
+    try:
+        conn = connect(target, timeout)
+    except (OSError, ValueError):
+        return False
+    try:
+        conn.close()
+    except OSError:
+        pass
+    return True
+
+
+def replace_unreachable_display(env, probe=None, lookup=None):
+    """Move env from a dead TCP X11 display to the desktop session running now.
+
+    Returns True when DISPLAY changed. A display that answers, a local socket
+    display, Wayland and every Windows environment are left alone, and so is
+    env when no live desktop session is found.
+    """
+    if IS_WINDOWS:
+        return False
+    before = str(env.get("DISPLAY") or "")
+    if (probe or x11_display_reachable)(before) is not False:
+        return False
+    refresh_display_environment(env, lookup=lookup)
+    return str(env.get("DISPLAY") or "") != before
+
+
 def relay_child_environment(environ=None):
-    """Environment for engines started by the relay: never forward again."""
+    """Environment for engines started by the relay: never forward again, and
+    always the display of the desktop session running now."""
     env = dict(os.environ if environ is None else environ)
     for key in SSH_SESSION_ENV:
         env.pop(key, None)
     env[NO_RELAY_ENV] = "1"
-    return env
+    return refresh_display_environment(env)
 
 
 # ---------------------------------------------------------------------------
@@ -868,8 +1037,13 @@ class RelayServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.token = token
         self.engine_command = list(engine_command)
         self.log = log or (lambda *_args, **_kwargs: None)
-        self.child_env = relay_child_environment(environ)
+        self.base_environ = dict(environ) if environ is not None else None
         super().__init__(("127.0.0.1", port), _RelayHandler)
+
+    @property
+    def child_env(self):
+        """Built for every engine: the desktop session can change while the relay runs."""
+        return relay_child_environment(self.base_environ)
 
     def server_bind(self):
         if IS_WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

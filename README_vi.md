@@ -12,9 +12,11 @@ Giúp bạn không bỏ lỡ những lúc AI agent cần hỏi ý kiến, xin qu
 
 - **Hiển thị trên tất cả màn hình**: Tự động phát hiện toàn bộ màn hình đang kết nối và hiển thị banner thông báo nổi kèm âm thanh cảnh báo, giúp bạn luôn nhìn thấy thông báo ở bất kỳ màn hình nào.
 - **Chuyển nhanh đến cửa sổ (`Alt + Q`)**: Bấm nút *"Đến cửa sổ"* trên thông báo hoặc nhấn `Alt + Q` (hoặc chạy lệnh `anoti focus`) để chuyển ngay về cửa sổ terminal, IDE hoặc Claude desktop mà AI agent đang chờ phản hồi. Nếu không xác định hoặc không kích hoạt được cửa sổ nguồn, nút sẽ báo ngắn gọn lý do và thông báo vẫn được giữ trong hàng đợi.
+  Trên Linux X11, khi nhiều phiên Codex dùng chung máy chủ ứng dụng, trình thông báo tìm terminal đang chạy Codex theo dự án. Nếu trình soạn thảo có nhiều cửa sổ, hãy gửi yêu cầu từ cửa sổ cần ghi nhận. Khi tmux đã kết nối nhưng chưa xác định được cửa sổ, ứng dụng sẽ không mở thêm terminal.
 - **Tự động đóng khi vào cửa sổ**: Ngay khi bạn mở hoặc chuyển đến cửa sổ của agent, banner thông báo sẽ tự động đóng lại.
 - **Hàng đợi thông báo thông minh**: Tự sắp xếp và lưu trữ thông báo khi có nhiều agent cùng hoạt động. Xử lý xong một thông báo thì thông báo tiếp theo sẽ tự động hiển thị.
 - **Chuyển tiếp đến điện thoại và ứng dụng chat**: Hỗ trợ gửi thông báo qua webhook (Slack, Discord, Bark, ntfy, Lark/Feishu, DingTalk) khi bạn rời bàn làm việc.
+- **Thông báo qua SSH**: Khi agent chạy trên máy bạn SSH tới (terminal, Zed remote, VS Code Remote-SSH), popup hiện trên máy bạn đang dùng để SSH và nút *"Đến cửa sổ"* chuyển về cửa sổ SSH đó. Máy đích không hiện gì.
 - **Hỗ trợ đa nền tảng**: Hoạt động mượt mà trên cả Linux (Ubuntu, Debian, Fedora, Arch) và Windows (10, 11).
 
 ---
@@ -47,7 +49,7 @@ Cấu hình hook tích hợp được tự động cài đặt trong quá trình
 - **Cách 1: Dùng gói cài đặt `.deb` cho Ubuntu / Debian (khuyến nghị)**:
   Tải gói `.deb` mới nhất từ trang [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) và cài đặt:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.4.0_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.1_all.deb
   anoti setup-hooks
   ```
 
@@ -91,6 +93,9 @@ anoti config
 # Cập nhật phiên bản mới nhất
 anoti update
 
+# Hiện thông báo của agent trên host SSH ở máy này
+anoti ssh-setup myserver
+
 # Gỡ cài đặt hoàn toàn khỏi hệ thống
 anoti uninstall
 ```
@@ -133,6 +138,34 @@ Bấm **Đóng** hoặc phần card ngoài các nút để đóng banner Linux. 
 Khi X11 thiếu `xdotool` hoặc `wmctrl`, engine dùng `xprop` để liệt kê và đọc tên cửa sổ, cùng helper libX11 trong tiến trình riêng để yêu cầu focus. Engine chỉ xóa thông báo sau yêu cầu focus khi đã xác nhận đúng cửa sổ trở thành active.
 
 Bước capture trên X11 cũng dùng `xprop` khi hook chưa lấy được cửa sổ active. Engine xác minh quan hệ tiến trình rồi lưu token riêng của cửa sổ, giúp phân biệt các cửa sổ chung PID hoặc cùng tiêu đề, kể cả khi tiêu đề thay đổi. Phiên đã được xác minh giữ cửa sổ nguồn khi cửa sổ khác đang foreground. Với phiên đã capture bằng bản cũ, gửi lượt mới hoặc khởi động lại agent để ghi nhận lại; thông báo chưa xác định được cửa sổ vẫn được giữ trong queue.
+
+### Thông báo qua SSH
+
+Cài anoti trên cả hai máy: máy bạn dùng để SSH (máy client) và host SSH nơi agent chạy. Sau đó, trên máy client, chạy một lần cho mỗi host, dùng đúng tên bạn gõ sau `ssh`:
+
+```bash
+anoti ssh-setup myserver          # hoặc user@myserver
+```
+
+Lệnh này:
+
+- thêm `RemoteForward 127.0.0.1:47821 127.0.0.1:47821` cho host vào `~/.ssh/config` (trong một khối có đánh dấu, sau khi sao lưu file);
+- lưu một token ngẫu nhiên trên host qua `ssh` (`~/.config/ai-agent-notifier/relay-client.json`);
+- chạy một relay nhỏ trên máy client, chỉ nghe ở `127.0.0.1` và tự khởi động khi đăng nhập (autostart trên Linux, logon trên Windows).
+
+Đóng rồi mở lại các kết nối SSH, kể cả cửa sổ remote của Zed và VS Code, để tunnel được tạo. Trong một phiên SSH mới trên host, `anoti relay status` cho biết relay có kết nối được không, còn `anoti test` gửi thử một thông báo về máy client.
+
+Agent chạy trong tmux đi theo tmux client bạn dùng gần nhất: gõ qua một client SSH thì thông báo về máy đó, kể cả khi tmux session được mở từ màn hình của host; gõ ở màn hình host thì thông báo hiện ở host.
+
+Trong phiên SSH, host không bao giờ tự hiện popup. Nếu không kết nối được relay, thông báo bị bỏ qua trên màn hình (webhook cấu hình trên host vẫn chạy). Hai trường hợp giữ hành vi cũ: X11 forwarding (`ssh -X`) và `"ssh": {"remote_display": true}` trong `config.json` của host. Khi display được forward không còn, ví dụ phiên tmux mở qua `ssh -X` được attach lại tại màn hình host sau khi phiên SSH kết thúc, popup được vẽ trên desktop đang chạy của host thay vì rơi về thông báo hệ thống thông thường.
+
+```bash
+anoti relay status                 # trạng thái relay, tự khởi động, các host đã thiết lập
+anoti relay restart                # khởi động lại sau khi thay đổi
+anoti ssh-setup --remove myserver  # gỡ khối cấu hình và token của host
+```
+
+Mỗi host chỉ một kết nối SSH giữ được cổng tunnel; các kết nối sau tới cùng host sẽ có cảnh báo forwarding và thông báo của chúng đi qua tunnel của kết nối đầu. Gỡ cài đặt anoti sẽ gỡ relay, mục tự khởi động và các khối anoti trong `~/.ssh/config`; hãy chạy `anoti ssh-setup --remove <host>` trước để xóa token đã lưu trên host.
 
 ---
 

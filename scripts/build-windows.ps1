@@ -44,6 +44,8 @@ Write-Host "Compiling anoti.exe..."
     --onedir `
     --console `
     --name "anoti" `
+    --paths (Join-Path $RepoDir "bin") `
+    --hidden-import notifier_backends.relay `
     --distpath $DistDir `
     --workpath $BuildDir `
     (Join-Path $RepoDir "bin\anoti")

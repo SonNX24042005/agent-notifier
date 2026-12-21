@@ -283,6 +283,9 @@ $MergeScript | & $PythonExe -
 if ($LASTEXITCODE -ne 0) { throw "Could not merge notifier hook configuration." }
 & $PythonExe (Join-Path $UserHome ".codex\notify.py") --configure-tui
 
+# Restart the SSH relay so it runs the new engine; does nothing when unused.
+try { & $PythonExe (Join-Path $LocalBin "anoti") relay restart | Out-Null } catch { }
+
 Write-Host "=== 6. Kiem tra thong bao thu nghiem ===" -ForegroundColor Cyan
 & $PythonExe (Join-Path $LocalBin "multi-desktop-notify.py") `
     --app-name="AI Agent Notifier" `

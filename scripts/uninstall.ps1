@@ -12,6 +12,13 @@ if (Get-Command python -ErrorAction SilentlyContinue) {
     $PythonExe = "py"
 }
 
+$AnotiScript = Join-Path $env:USERPROFILE ".local\bin\anoti"
+if ($PythonExe -and (Test-Path $AnotiScript)) {
+    # Stops the SSH relay, removes its logon entry, the anoti blocks in
+    # ~/.ssh/config (after a backup) and the relay token files.
+    try { & $PythonExe $AnotiScript relay purge } catch { }
+}
+
 if ($PythonExe) {
     $NotifierHook = Join-Path $env:USERPROFILE ".codex\notify.py"
     if (Test-Path $NotifierHook) {

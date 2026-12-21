@@ -1,6 +1,6 @@
 ; Inno Setup Script for AI Agent Desktop Notifier (anoti)
 #define MyAppName "AI Agent Desktop Notifier"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.1"
 #define MyAppPublisher "SonNX24042005"
 #define MyAppURL "https://github.com/SonNX24042005/agent-notifier"
 #define MyAppExeName "anoti.exe"
@@ -46,9 +46,24 @@ begin
   Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  Anoti: String;
+begin
+  // A running SSH relay keeps multi-desktop-notify.exe open; stop it so the
+  // upgrade can replace the file. [Run] starts it again when it is enabled.
+  Anoti := ExpandConstant('{app}\anoti.exe');
+  if FileExists(Anoti) then
+    Exec(Anoti, 'relay stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
+
 [Run]
 Filename: "{app}\anoti.exe"; Parameters: "setup-hooks"; Flags: runhidden
+Filename: "{app}\anoti.exe"; Parameters: "relay restart"; Flags: runhidden
 
 [UninstallRun]
+Filename: "{app}\anoti.exe"; Parameters: "relay purge"; Flags: runhidden; RunOnceId: "RelayPurge"
 Filename: "{app}\anoti.exe"; Parameters: "uninstall"; Flags: runhidden
 

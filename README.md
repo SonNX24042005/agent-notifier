@@ -12,9 +12,11 @@ Never miss an AI agent asking for permission, waiting for input, or completing a
 
 - **Multi-monitor overlay**: Displays floating notification banners across all connected monitors with an audible alert, ensuring you notice it regardless of which screen you are looking at.
 - **1-click window focus (`Alt + Q`)**: Click *"Go to window"* or press `Alt + Q` (or run `anoti focus`) to switch immediately to the terminal, IDE or Claude desktop window where the agent is waiting. If the source window cannot be identified or activated, the button briefly shows why and the notification stays in the queue.
+  On Linux X11, Codex sessions sharing an app server use the foreground terminal for their project. If several windows belong to one editor, send a prompt from the intended window to capture it. An ambiguous attached tmux session will not open another terminal.
 - **Auto-dismiss on focus**: Automatically closes the popup banner as soon as you focus the agent's window.
 - **Queue management**: Stacks notifications when multiple agents or tasks are running. Resolving one notification immediately shows the next pending one.
 - **Mobile and chat webhooks**: Optionally relays notifications to your phone or team channels (Slack, Discord, Bark, ntfy, Lark/Feishu, DingTalk) when you step away from your computer.
+- **Notifications over SSH**: When an agent runs on a machine you reach over SSH (terminal, Zed remote, VS Code Remote-SSH), the popup appears on the computer you are SSHing from and *"Go to window"* focuses your SSH window. The remote machine shows nothing.
 - **Cross-platform**: Works seamlessly on both Linux (Ubuntu, Debian, Fedora, Arch) and Windows (10, 11).
 
 ---
@@ -47,7 +49,7 @@ Hooks are automatically configured during installation or can be refreshed at an
 - **Option 1: Debian / Ubuntu package (recommended)**:
   Download the latest `.deb` package from [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) and install:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.4.0_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.1_all.deb
   anoti setup-hooks
   ```
 
@@ -91,6 +93,9 @@ anoti config
 # Update to the latest version
 anoti update
 
+# Show notifications from agents on an SSH host here
+anoti ssh-setup myserver
+
 # Cleanly uninstall
 anoti uninstall
 ```
@@ -133,6 +138,34 @@ Click **Đóng** or the card outside its buttons to dismiss a Linux banner. All 
 When `xdotool` or `wmctrl` is unavailable on X11, the engine uses `xprop` for window enumeration and names, and an isolated libX11 helper for activation. It clears a notification after a focus request only when the target window is confirmed active.
 
 X11 session capture also uses `xprop` when a hook cannot obtain the active window. It verifies the window's process ancestry and stores a per-window token, so windows sharing a PID or title remain distinct even after their titles change. Existing verified sessions keep their source window when another window is foreground. Submit a new prompt or restart an agent to repair a session captured by an older version; unresolved notifications keep their existing queue entries.
+
+### Notifications over SSH
+
+Install anoti on both computers: the one you SSH from (the client) and the SSH host where the agents run. Then, on the client, run once per host, using the name you type after `ssh`:
+
+```bash
+anoti ssh-setup myserver          # or user@myserver
+```
+
+This command:
+
+- adds `RemoteForward 127.0.0.1:47821 127.0.0.1:47821` for the host to `~/.ssh/config` (inside a marked block, after a backup of the file);
+- stores a random token on the host through `ssh` (`~/.config/ai-agent-notifier/relay-client.json`);
+- starts a small relay on the client that listens only on `127.0.0.1` and starts automatically at login (Linux autostart, Windows logon).
+
+Close and reopen your SSH connections, including Zed and VS Code remote windows, so the tunnel is created. In a new SSH session on the host, `anoti relay status` shows whether the relay is reachable, and `anoti test` sends a notification to the client.
+
+Agents inside tmux follow the tmux client you used last: typing through an SSH client sends notifications to that client, even when the tmux session was started at the host's own desktop, and typing at the host's desktop shows them there.
+
+Inside an SSH session the host never draws a popup itself. If the relay cannot be reached, the notification is skipped on screen (webhooks configured on the host still run). Two exceptions keep the previous behavior: X11 forwarding (`ssh -X`), and `"ssh": {"remote_display": true}` in the host's `config.json`. When the forwarded display is gone, for example after a tmux session started over `ssh -X` is attached again at the host's desk, the popup is drawn on the host's running desktop instead of falling back to a plain system notification.
+
+```bash
+anoti relay status                 # relay state, autostart, configured hosts
+anoti relay restart                # restart after changes
+anoti ssh-setup --remove myserver  # remove the host's block and token
+```
+
+Only one SSH connection per host can own the tunnel port; later connections to the same host print a forwarding warning and their notifications use the first connection's tunnel. Uninstalling anoti removes the relay, its autostart entry and the anoti blocks in `~/.ssh/config`; run `anoti ssh-setup --remove <host>` first to delete the token stored on a host.
 
 ---
 

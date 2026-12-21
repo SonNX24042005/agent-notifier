@@ -94,6 +94,19 @@ try:
 except Exception:  # keep notifications working if the module is missing
     ssh_relay = None
 
+# An agent started in an SSH login with X11 forwarding keeps
+# DISPLAY=localhost:10.0 after the login ends, for example in a tmux session
+# attached again at this host's desk. GTK cannot open that display and the
+# popup would only fall back to a plain system notification, so the engine
+# draws on the desktop session running now. ORIGINAL_DISPLAY keeps the
+# inherited value for SSH routing.
+DISPLAY_REPLACED = False
+if not IS_WINDOWS and ssh_relay is not None and hasattr(ssh_relay, "replace_unreachable_display"):
+    try:
+        DISPLAY_REPLACED = bool(ssh_relay.replace_unreachable_display(os.environ))
+    except Exception:
+        DISPLAY_REPLACED = False
+
 # Ensure ~/.local/bin, DISPLAY, and XAUTHORITY are available in background hook processes on Linux
 if not IS_WINDOWS:
     _extra_bins = [
@@ -126,8 +139,9 @@ if not IS_WINDOWS:
         try:
             uid = os.getuid()
             _disp_now = str(os.environ.get("DISPLAY") or "").strip().lower()
-            _is_forwarded_disp = _disp_now.startswith("localhost:") or bool(
-                os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT")
+            _is_forwarded_disp = not DISPLAY_REPLACED and (
+                _disp_now.startswith("localhost:")
+                or bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"))
             )
             _xauth_candidates = (
                 [
@@ -964,7 +978,7 @@ def get_session_window(session_id):
     reused or closed window IDs.
     """
     info = get_session_window_info(session_id)
-    if not info:
+    if not info or (info.get("backend") == "x11" and _is_codex_daemon(info.get("caller_pid"))):
         return ""
     wid = info.get("window_id", "")
     if not wid or not is_valid_toplevel_window(wid):
@@ -1559,6 +1573,31 @@ $notifier.Show($toast)
     t.start()
 
 
+def fallback_summary(app_name, title):
+    """Summary for a plain system notification.
+
+    notify-send carries the agent name in --app-name, so repeating it in the
+    text would read as "[Claude Code] Claude Code: ...". Tags already in the
+    title, such as the [host] the SSH relay adds, are kept.
+    """
+    text = " ".join(str(title or "").split())
+    name = " ".join(str(app_name or "").split())
+    if not name:
+        return text or "Notification"
+    tags = ""
+    while text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            break
+        tags += text[:end + 1] + " "
+        text = text[end + 1:].lstrip()
+    if text.lower().startswith(name.lower()):
+        rest = text[len(name):].lstrip(" :-\u2013\u2014")
+        if rest:
+            text = rest
+    return (tags + text).strip() or name
+
+
 def send_fallback_notify(app_name, title, message, urgency="normal", timeout=0):
     """Fallback standard desktop notification using notify-send (Linux) or Toast (Windows)."""
     if not notifications_enabled():
@@ -1567,7 +1606,8 @@ def send_fallback_notify(app_name, title, message, urgency="normal", timeout=0):
         send_windows_toast_async(app_name, title, message)
         return
     try:
-        cmd = ["notify-send", f"[{app_name}] {title}", message, "-u", urgency]
+        cmd = ["notify-send", fallback_summary(app_name, title), message,
+               "-u", urgency, "-a", str(app_name or "AI Agent")]
         if timeout > 0:
             cmd.extend(["-t", str(timeout * 1000)])
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -2089,13 +2129,62 @@ def _tmux_cmd(socket_path, *args, timeout=1.0):
     return res.stdout
 
 
+def _is_codex_daemon(pid):
+    """A shared app-server inherits the first terminal's tmux environment."""
+    if not pid or not sys.platform.startswith("linux"):
+        return False
+    try:
+        proc = Path("/proc") / str(int(pid))
+        if (proc / "comm").read_text().strip() != "codex":
+            return False
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        return args[1:2] == [b"app-server"] and b"--managed-daemon" in args
+    except (OSError, ValueError):
+        return False
+
+
+def _codex_terminal_pid(project_hint, session_id, active_wid=""):
+    """Resolve a shared daemon's hook to a foreground Codex client on this desktop."""
+    candidates = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid() or (proc / "comm").read_text().strip() != "codex":
+                continue
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            # Only foreground process groups with a controlling terminal.
+            if fields[4] == "0" or fields[2] != fields[5]:
+                continue
+            if project_hint and (proc / "cwd").readlink().name != project_hint:
+                continue
+            candidates.append(int(proc.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    if len(candidates) == 1:
+        return candidates[0]
+    if active_wid and candidates:
+        owner = get_window_pid(active_wid)
+        matches = []
+        for pid in candidates:
+            context = get_tmux_context(pid)
+            if context:
+                if find_tmux_client_window(context, preferred_wid=active_wid) == active_wid:
+                    matches.append(pid)
+            elif owner in get_process_ancestors(pid):
+                matches.append(pid)
+        if len(matches) == 1:
+            return matches[0]
+    cached = get_session_window_info(session_id) or {}
+    previous = cached.get("caller_pid")
+    return previous if previous in candidates else 0
+
+
 def get_tmux_context(caller_pid):
     """Linux: describes the tmux pane hosting caller_pid, or None outside tmux.
 
     Agents started inside tmux descend from the tmux server, not from the
     terminal window showing them, so the PID tree alone never reaches a window.
     """
-    if IS_WINDOWS:
+    if IS_WINDOWS or _is_codex_daemon(caller_pid):
         return None
     curr = int(caller_pid or 0)
     visited = set()
@@ -2125,7 +2214,7 @@ def get_tmux_context(caller_pid):
     return {"socket": socket_path, "pane": pane, "session": session, "clients": [c[0] for c in clients]}
 
 
-def find_tmux_client_window(tmux_ctx, managed_windows=None):
+def find_tmux_client_window(tmux_ctx, managed_windows=None, preferred_wid=""):
     """Linux X11: the window of the most recently active local client attached to the agent's tmux session."""
     if not tmux_ctx or not tmux_ctx.get("clients"):
         return ""
@@ -2141,11 +2230,24 @@ def find_tmux_client_window(tmux_ctx, managed_windows=None):
             if len(matches) == 1:
                 return matches[0][0]
             if matches:
-                # One terminal process may own several windows; tmux sets the
-                # title to the session name by default, so use it to break the tie.
-                titled = [wid for wid, name in matches if tmux_ctx["session"].lower() in str(name).lower()]
+                # Editors can host multiple terminals under one GUI process.
+                # A session named "fp" must never match "fps".
+                session = re.escape(tmux_ctx["session"])
+                titled = [wid for wid, name in matches
+                          if re.search(rf"(?<![\w.-]){session}(?![\w.-])", str(name))]
                 if len(titled) == 1:
                     return titled[0]
+                try:
+                    project = Path(f"/proc/{client_pid}/cwd").readlink().name
+                except OSError:
+                    project = ""
+                by_project = [wid for wid, name in matches
+                              if project and re.search(rf"(?<![\w.-]){re.escape(project)}(?![\w.-])",
+                                                       str(name), re.IGNORECASE)]
+                if len(by_project) == 1:
+                    return by_project[0]
+                if any(wid == preferred_wid for wid, _ in matches):
+                    return preferred_wid
                 break
             curr = _get_parent_pid(curr)
     return ""
@@ -2213,7 +2315,8 @@ def find_target_window(window_id_arg="", caller_pid=None, project_hint="", calle
     if not IS_WINDOWS and not is_wayland_session() and not is_remote_x11_session():
         tmux_ctx = get_tmux_context(caller_pid)
         if tmux_ctx:
-            wid = find_tmux_client_window(tmux_ctx)
+            preferred = get_session_window(session_id) or str(window_id_arg or "")
+            wid = find_tmux_client_window(tmux_ctx, preferred_wid=preferred)
             if wid and session_id:
                 save_session_window(session_id, wid, project_hint, int(caller_pid or 0), precision="window")
             return wid
@@ -2837,12 +2940,16 @@ def focus_notification_target(target_window_id="", caller_pid=0, project_hint=""
     resolved_target = target_window_id
 
     if not IS_WINDOWS and not is_wayland_session() and not is_remote_x11_session():
+        # Pending notifications created before the daemon was disambiguated.
+        if _is_codex_daemon(caller_pid):
+            caller_pid = _codex_terminal_pid(project_hint, session_id)
+            resolved_target = ""
         tmux_ctx = get_tmux_context(caller_pid)
         if tmux_ctx:
-            wid = find_tmux_client_window(tmux_ctx)
+            wid = find_tmux_client_window(tmux_ctx, preferred_wid=get_session_window(session_id))
             if wid:
                 select_tmux_pane(tmux_ctx)
-            else:
+            elif not tmux_ctx["clients"]:
                 # Detached session: reattach it in a new terminal window.
                 wid = open_terminal_for_tmux(tmux_ctx)
             if not wid:
@@ -3289,6 +3396,21 @@ def focus_active_or_queued_notification():
                     valid_sessions.append((sinfo.get("updated_at", 0), sid, sinfo))
             valid_sessions.sort(key=lambda x: x[0], reverse=True)
             for _, sid, sinfo in valid_sessions:
+                local_x11 = sys.platform.startswith("linux") and sinfo.get("backend") == "x11"
+                if local_x11 and _is_codex_daemon(sinfo.get("caller_pid")):
+                    continue
+                if local_x11 and sinfo.get("app_hint") == "Codex":
+                    wid = get_session_window(sid)
+                    if not wid:
+                        continue
+                    _, focused = focus_notification_target(
+                        wid, sinfo.get("caller_pid", 0), sinfo.get("project_hint", ""),
+                        sid, app_hint="Codex",
+                    )
+                    if focused:
+                        kill_previous_instance()
+                        return 0
+                    continue
                 if focus_target_window(
                     sinfo.get("window_id", ""),
                     caller_pid=sinfo.get("caller_pid", sinfo.get("pid", 0)),
@@ -3857,6 +3979,10 @@ def main():
     args, _ = parser.parse_known_args()
     global _SSH_CONTEXT
     _SSH_CONTEXT = None
+    if DISPLAY_REPLACED and not args.relay_serve:
+        record_notification_trace("display-replaced", original=ORIGINAL_DISPLAY,
+                                  display=os.environ.get("DISPLAY", ""),
+                                  session=args.session_id)
 
     if args.notifications is not None:
         try:
@@ -3942,6 +4068,24 @@ def main():
                 print("[ERROR] Khong tim thay install.sh cuc bo.")
         return
 
+    # Resolve once so capture, popup clicks and the Alt+Q queue share the same client.
+    if (args.app_name == "Codex" and _is_codex_daemon(args.caller_pid)
+            and not is_wayland_session() and not is_remote_x11_session()):
+        if args.capture_session and not args.window_id:
+            args.window_id = get_current_active_window()
+        args.caller_pid = _codex_terminal_pid(
+            args.project_hint, args.session_id, args.window_id if args.capture_session else "",
+        )
+        # The daemon can also inherit an unrelated tmux client's SSH route.
+        if args.caller_pid and ssh_relay is not None and not args.from_queue:
+            client_env = _read_proc_environ(args.caller_pid)
+            if client_env and not os.environ.get(ssh_relay.NO_RELAY_ENV):
+                _SSH_CONTEXT = ssh_relay.ssh_context(
+                    client_env, latest_lookup=lambda: None, relay_check=lambda: False,
+                )
+        if args.from_queue or not args.caller_pid:
+            args.window_id = ""
+
     # 1. Session capture mode
     if args.capture_session:
         # Inside an SSH login the active window belongs to the SSH client, so
@@ -4002,13 +4146,18 @@ def main():
 
         if not target_wid:
             target_wid = find_target_window(
-                window_id_arg=args.window_id,
+                window_id_arg=w_arg,
                 caller_pid=args.caller_pid,
                 project_hint=args.project_hint,
                 caller_tty=args.caller_tty,
                 terminal_screen=getattr(args, "terminal_screen", ""),
                 session_id=args.session_id,
             )
+            # A tmux client can belong to an editor with changing tab titles.
+            # Keep the verified X11 window token across those title changes.
+            if (sys.platform.startswith("linux") and target_wid and target_wid == w_arg
+                    and args.app_name == "Codex" and get_tmux_context(c_pid)):
+                capture_precision = "authoritative"
 
         record_notification_trace("capture", app=args.app_name, session=args.session_id,
                                   caller=args.caller_pid, window=target_wid)

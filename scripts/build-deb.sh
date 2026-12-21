@@ -7,7 +7,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 VERSION="${VERSION:-$(grep -E '^VERSION = ' "$REPO_DIR/bin/anoti" | head -n 1 | cut -d'"' -f2)}"
 if [ -z "$VERSION" ]; then
-    VERSION="1.4.0"
+    VERSION="1.4.1"
 fi
 
 PACKAGE_NAME="ai-agent-desktop-notifier"
