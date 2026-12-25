@@ -1166,6 +1166,18 @@ def save_to_queue(key, notif_item):
         return int(notif_item.get("generation", 0) or 0)
 
 
+def _queue_order(item):
+    return int(item.get("generation", 0) or 0), float(item.get("created_at", 0) or 0)
+
+
+def _is_newest_popup(item, queue):
+    order = _queue_order(item)
+    return not any(
+        isinstance(other, dict) and not other.get("dismissed") and _queue_order(other) > order
+        for other in queue.values()
+    )
+
+
 def is_current_queue_generation(key, generation, require_newest=False):
     """Checks that a popup still represents the current queue generation."""
     if not key:
@@ -1176,21 +1188,7 @@ def is_current_queue_generation(key, generation, require_newest=False):
         return False
     if int(current.get("generation", 0) or 0) != int(generation or 0):
         return False
-    if require_newest:
-        current_order = (
-            int(current.get("generation", 0) or 0),
-            float(current.get("created_at", 0) or 0),
-        )
-        for item in queue.values():
-            if not isinstance(item, dict) or item.get("dismissed", False):
-                continue
-            item_order = (
-                int(item.get("generation", 0) or 0),
-                float(item.get("created_at", 0) or 0),
-            )
-            if item_order > current_order:
-                return False
-    return True
+    return not require_newest or _is_newest_popup(current, queue)
 
 
 def claim_popup(key, generation):
@@ -1207,19 +1205,8 @@ def claim_popup(key, generation):
         current_generation = int(current.get("generation", 0) or 0)
         if current_generation != int(generation or 0):
             return False
-        current_order = (
-            current_generation,
-            float(current.get("created_at", 0) or 0),
-        )
-        for item in queue.values():
-            if not isinstance(item, dict) or item.get("dismissed", False):
-                continue
-            item_order = (
-                int(item.get("generation", 0) or 0),
-                float(item.get("created_at", 0) or 0),
-            )
-            if item_order > current_order:
-                return False
+        if not _is_newest_popup(current, queue):
+            return False
 
         # Claim and replacement happen under the queue transaction. A stale
         # process therefore cannot kill a newer popup after losing the race.
@@ -1227,24 +1214,29 @@ def claim_popup(key, generation):
         return True
 
 
-def remove_from_queue(key, generation=None):
-    """Removes a resolved notification unless a newer generation replaced it."""
+def remove_from_queue(key, generation=None, *, close_popup=False):
+    """Remove the matching generation and tell the caller whether to advance the popup stack."""
     if not key:
-        return
+        return False
     with file_lock(QUEUE_LOCK_FILE, timeout=1.5) as acquired:
         if not acquired:
             raise TimeoutError("Could not acquire the notification queue lock")
         queue = safe_load_json(QUEUE_CACHE_FILE, default={})
         current = queue.get(key)
-        generation_matches = (
-            generation is None
-            or not isinstance(current, dict)
-            or int(current.get("generation", 0) or 0) == int(generation)
-        )
-        if key in queue and generation_matches:
-            del queue[key]
-            if not atomic_write_json(QUEUE_CACHE_FILE, queue):
-                raise OSError("Could not persist the dismissed notification")
+        if not isinstance(current, dict):
+            return False
+        if generation is not None and int(current.get("generation", 0) or 0) != int(generation):
+            return False
+
+        del queue[key]
+        if not atomic_write_json(QUEUE_CACHE_FILE, queue):
+            raise OSError("Could not persist the dismissed notification")
+        if close_popup:
+            # Another popup may have claimed the display while focus was in progress.
+            if current.get("dismissed") or not _is_newest_popup(current, queue):
+                return False
+            kill_previous_instance()
+        return True
 
 
 def complete_popup_dismissal(queue_key, generation):
@@ -3352,79 +3344,31 @@ def focus_target_window(window_id="", verify_timeout=0.4, caller_pid=0, project_
 
 
 def focus_active_or_queued_notification():
-    """Focuses the newest pending notification's exact source window."""
+    """Focus only the current notification. A session capture is not a pending event."""
     queue = load_notification_queue()
-    if queue:
-        pending = []
-        for k, v in queue.items():
-            if isinstance(v, dict):
-                pending.append((v.get("created_at", 0), k, v))
-        pending.sort(
-            key=lambda x: (int(x[2].get("generation", 0) or 0), x[0]),
-            reverse=True,
-        )
+    if not queue:
+        return 1
 
-        for _, k, item in pending:
-            caller_pid = item.get("caller_pid", 0)
-            project_hint = item.get("project_hint", "")
-            session_id = item.get("session_id", "")
-            wid, focused = focus_notification_target(
-                target_window_id=item.get("target_window_id", ""),
-                caller_pid=caller_pid,
-                project_hint=project_hint,
-                session_id=session_id,
-                app_hint=item.get("app_name", ""),
-                allow_gdk=False,
-            )
-            if focused:
-                kill_previous_instance()
-                remove_from_queue(k, generation=item.get("generation"))
-                pop_next_notification_async(exclude_key=k)
-                return 0
-            # Focus failed: preserve the queue item and try the next one.
-        if pending:
-            return 1
+    key = max(queue, key=lambda k: _queue_order(queue[k]))
+    item = queue[key]
+    _, focused = focus_notification_target(
+        target_window_id=item.get("target_window_id", ""),
+        caller_pid=item.get("caller_pid", 0),
+        project_hint=item.get("project_hint", ""),
+        session_id=item.get("session_id", ""),
+        app_hint=item.get("app_name", ""),
+        allow_gdk=False,
+    )
+    if not focused:
+        return 1
 
-    # Fallback if queue is empty: check session cache
-    if os.path.exists(SESSION_CACHE_FILE):
-        try:
-            with file_lock(SESSION_LOCK_FILE, timeout=0.5):
-                sessions = safe_load_json(SESSION_CACHE_FILE, default={})
-            valid_sessions = []
-            for sid, sinfo in sessions.items():
-                if isinstance(sinfo, dict) and sinfo.get("window_id"):
-                    valid_sessions.append((sinfo.get("updated_at", 0), sid, sinfo))
-            valid_sessions.sort(key=lambda x: x[0], reverse=True)
-            for _, sid, sinfo in valid_sessions:
-                local_x11 = sys.platform.startswith("linux") and sinfo.get("backend") == "x11"
-                if local_x11 and _is_codex_daemon(sinfo.get("caller_pid")):
-                    continue
-                if local_x11 and sinfo.get("app_hint") == "Codex":
-                    wid = get_session_window(sid)
-                    if not wid:
-                        continue
-                    _, focused = focus_notification_target(
-                        wid, sinfo.get("caller_pid", 0), sinfo.get("project_hint", ""),
-                        sid, app_hint="Codex",
-                    )
-                    if focused:
-                        kill_previous_instance()
-                        return 0
-                    continue
-                if focus_target_window(
-                    sinfo.get("window_id", ""),
-                    caller_pid=sinfo.get("caller_pid", sinfo.get("pid", 0)),
-                    project_hint=sinfo.get("project_hint", ""),
-                    session_id=sid,
-                    app_hint=sinfo.get("app_hint", ""),
-                ):
-                    kill_previous_instance()
-                    return 0
-        except Exception:
-            pass
-
-    # Never focus random developer windows when ambiguous
-    return 1
+    try:
+        if remove_from_queue(key, generation=item.get("generation"), close_popup=True):
+            pop_next_notification_async(exclude_key=key)
+    except OSError as exc:
+        print(f"Could not finish closing notification: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def extract_summary_from_payload(questions_json_raw, fallback_message):
@@ -4010,6 +3954,11 @@ def main():
 
     # 0. Global focus command
     if args.focus:
+        if sys.platform == "linux" and os.environ.get("DISPLAY") and not is_remote_x11_session():
+            from notifier_backends.linux.x11.window_system import request_forwarded_popup_focus
+            closed = request_forwarded_popup_focus()
+            if closed is not None:
+                sys.exit(0 if closed else 1)
         sys.exit(focus_active_or_queued_notification())
 
     # 0. Lifecycle management flags

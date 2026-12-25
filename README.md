@@ -29,13 +29,17 @@ Never miss an AI agent asking for permission, waiting for input, or completing a
 
 Hooks are automatically configured during installation or can be refreshed at any time using `anoti setup-hooks`.
 
+For Codex CLI, open `/hooks` and review the new `PreToolUse` hook for `notify.py`. Trust it to see a popup when Codex calls `request_user_input` or `request_user_input_async`. Reopen Codex if the hook is missing from the list. Questions written in ordinary chat text do not trigger this hook.
+
 ---
 
 ## Quick installation
 
+**Known limitation in v1.4.2.** On a fresh installation, the `.deb` hooks look for the engine in the user profile, and the Windows bundle may try to run the Codex hook with `anoti.exe` as its Python interpreter. Both can prevent notifications. For agent hooks, use the source installation in option 2 below on each machine.
+
 ### Windows
 
-- **Option 1: Graphical installer (recommended)**:
+- **Option 1: Graphical installer**:
   Download and run `anoti-setup.exe` from [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases). The installer automatically sets up the application and agent hooks.
 
 - **Option 2: One-line PowerShell command**:
@@ -46,10 +50,10 @@ Hooks are automatically configured during installation or can be refreshed at an
 
 ### Linux (Ubuntu / Debian / Fedora / Arch)
 
-- **Option 1: Debian / Ubuntu package (recommended)**:
+- **Option 1: Debian / Ubuntu package**:
   Download the latest `.deb` package from [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) and install:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.4.1_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.2_all.deb
   anoti setup-hooks
   ```
 
@@ -117,7 +121,7 @@ Disabling closes active overlays at the next UI check (every 250 ms). New events
 
 - `Enter` / `Space` / `F`: Focus the target window.
 - `Esc` / `Q`: Dismiss the current notification.
-- Global shortcut: `Alt + Q` (Linux) jumps directly to the waiting agent window.
+- On Linux, `Alt + Q` focuses the source of the current notification and closes it after the switch succeeds. Press again for the next pending notification. If none remain, the active window stays unchanged.
 
 Keyboard shortcuts work while the popup has keyboard focus. The popup allows focus after user interaction and requests no focus when it first appears.
 
@@ -157,7 +161,9 @@ Close and reopen your SSH connections, including Zed and VS Code remote windows,
 
 Agents inside tmux follow the tmux client you used last: typing through an SSH client sends notifications to that client, even when the tmux session was started at the host's own desktop, and typing at the host's desktop shows them there.
 
-Inside an SSH session the host never draws a popup itself. If the relay cannot be reached, the notification is skipped on screen (webhooks configured on the host still run). Two exceptions keep the previous behavior: X11 forwarding (`ssh -X`), and `"ssh": {"remote_display": true}` in the host's `config.json`. When the forwarded display is gone, for example after a tmux session started over `ssh -X` is attached again at the host's desk, the popup is drawn on the host's running desktop instead of falling back to a plain system notification.
+If the relay is unavailable, the host normally skips the popup and still runs its webhooks. With X11 forwarding (`ssh -X`), the host can display the banner on the client. Update anoti on both machines so `Alt + Q` on the client can activate the frontmost forwarded banner. The host verifies the window switch and removes the notification from its own queue.
+
+Setting `"ssh": {"remote_display": true}` in the host's `config.json` also allows the host to display a popup. When a forwarded display has disconnected, a session such as tmux can use the host's running desktop instead.
 
 ```bash
 anoti relay status                 # relay state, autostart, configured hosts

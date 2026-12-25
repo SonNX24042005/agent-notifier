@@ -113,7 +113,7 @@ if os.path.exists(codex_hooks):
         with open(codex_hooks, "r") as f:
             data_hooks = json.load(f)
         if isinstance(data_hooks, dict) and "hooks" in data_hooks and isinstance(data_hooks["hooks"], dict):
-            for event_name in ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop"):
+            for event_name in ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"):
                 if event_name in data_hooks["hooks"] and isinstance(data_hooks["hooks"][event_name], list):
                     import runpy
                     clean_hooks = runpy.run_path(os.path.join(USER_HOME, ".codex", "notify.py"))["remove_notifier_hooks"]

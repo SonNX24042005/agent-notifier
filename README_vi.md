@@ -29,13 +29,17 @@ Giúp bạn không bỏ lỡ những lúc AI agent cần hỏi ý kiến, xin qu
 
 Cấu hình hook tích hợp được tự động cài đặt trong quá trình cài đặt ứng dụng, hoặc bạn có thể làm mới bất kỳ lúc nào bằng lệnh `anoti setup-hooks`.
 
+Trong Codex CLI, mở `/hooks` để kiểm tra và duyệt hook `PreToolUse` chạy `notify.py`. Bạn sẽ nhận thông báo khi Codex gọi `request_user_input` hoặc `request_user_input_async`. Nếu danh sách chưa hiện hook mới, hãy mở lại Codex. Câu hỏi viết trong tin nhắn thông thường không kích hoạt hook này.
+
 ---
 
 ## Hướng dẫn cài đặt nhanh
 
+**Giới hạn của v1.4.2.** Khi cài mới, hook của gói `.deb` tìm chương trình trong thư mục người dùng. Trên Windows, bản đóng gói có thể dùng `anoti.exe` làm trình chạy Python cho hook Codex. Cả hai trường hợp đều có thể khiến thông báo không hiện. Để dùng hook, hãy cài từ mã nguồn theo cách 2 bên dưới trên từng máy.
+
 ### Trên Windows
 
-- **Cách 1: Dùng bộ cài đặt giao diện `.exe` (khuyến nghị)**:
+- **Cách 1: Dùng bộ cài đặt giao diện `.exe`**:
   Tải và chạy tệp `anoti-setup.exe` từ trang [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases). Bộ cài đặt sẽ tự động thiết lập chương trình và tích hợp các hook cho agent.
 
 - **Cách 2: Cài đặt bằng PowerShell**:
@@ -46,10 +50,10 @@ Cấu hình hook tích hợp được tự động cài đặt trong quá trình
 
 ### Trên Linux (Ubuntu / Debian / Fedora / Arch)
 
-- **Cách 1: Dùng gói cài đặt `.deb` cho Ubuntu / Debian (khuyến nghị)**:
+- **Cách 1: Dùng gói cài đặt `.deb` cho Ubuntu / Debian**:
   Tải gói `.deb` mới nhất từ trang [GitHub Releases](https://github.com/SonNX24042005/agent-notifier/releases) và cài đặt:
   ```bash
-  sudo apt install ./ai-agent-desktop-notifier_1.4.1_all.deb
+  sudo apt install ./ai-agent-desktop-notifier_1.4.2_all.deb
   anoti setup-hooks
   ```
 
@@ -117,7 +121,7 @@ Khi tắt, popup đang mở đóng ở lần kiểm tra giao diện kế tiếp 
 
 - `Enter` / `Space` / `F`: Chuyển ngay đến cửa sổ ứng dụng.
 - `Esc` / `Q`: Đóng thông báo hiện tại.
-- Phím tắt toàn cục: Nhấn `Alt + Q` (trên Linux) để chuyển về cửa sổ agent từ bất cứ đâu.
+- Trên Linux, nhấn `Alt + Q` để chuyển đến cửa sổ gửi thông báo. Thông báo tự đóng sau khi chuyển thành công. Nhấn lần nữa để xử lý thông báo tiếp theo. Khi hết thông báo, cửa sổ đang dùng vẫn giữ nguyên.
 
 Phím tắt trong banner hoạt động khi popup có keyboard focus. Popup cho phép nhận focus sau thao tác của người dùng và yêu cầu không giành focus khi vừa xuất hiện.
 
@@ -157,7 +161,9 @@ Lệnh này:
 
 Agent chạy trong tmux đi theo tmux client bạn dùng gần nhất: gõ qua một client SSH thì thông báo về máy đó, kể cả khi tmux session được mở từ màn hình của host; gõ ở màn hình host thì thông báo hiện ở host.
 
-Trong phiên SSH, host không bao giờ tự hiện popup. Nếu không kết nối được relay, thông báo bị bỏ qua trên màn hình (webhook cấu hình trên host vẫn chạy). Hai trường hợp giữ hành vi cũ: X11 forwarding (`ssh -X`) và `"ssh": {"remote_display": true}` trong `config.json` của host. Khi display được forward không còn, ví dụ phiên tmux mở qua `ssh -X` được attach lại tại màn hình host sau khi phiên SSH kết thúc, popup được vẽ trên desktop đang chạy của host thay vì rơi về thông báo hệ thống thông thường.
+Khi không kết nối được relay, máy đích thường bỏ qua phần hiển thị và vẫn chạy webhook. Nếu dùng chuyển tiếp X11 (`ssh -X`), máy đích có thể hiển thị thông báo trên máy bạn. Cập nhật anoti trên cả hai máy để dùng `Alt + Q` với thông báo đang hiện trên cùng. Máy đích xác nhận đã chuyển đúng cửa sổ rồi xóa thông báo khỏi hàng đợi của nó.
+
+Tùy chọn `"ssh": {"remote_display": true}` trong `config.json` cũng cho phép máy đích hiển thị thông báo. Khi kết nối chuyển tiếp X11 đã ngắt, phiên còn chạy như tmux có thể dùng màn hình đang hoạt động của máy đích.
 
 ```bash
 anoti relay status                 # trạng thái relay, tự khởi động, các host đã thiết lập

@@ -13,7 +13,7 @@ import argparse
 import subprocess
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
 USER_HOME = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or os.path.expanduser("~"))
 LOCAL_BIN = USER_HOME / ".local" / "bin"
@@ -231,13 +231,15 @@ def cmd_status():
     if codex_hooks.exists() and codex_script.exists():
         try:
             import runpy
-            readable_command = runpy.run_path(str(codex_script))["readable_hook_command"]
+            adapter = runpy.run_path(str(codex_script))
+            readable_command = adapter["readable_hook_command"]
             hooks = json.loads(codex_hooks.read_text(encoding="utf-8")).get("hooks", {})
             codex_ok = all(any(
                 "notify.py" in readable_command(handler.get("command", ""))
                 for entry in hooks.get(event, []) if isinstance(entry, dict)
                 for handler in entry.get("hooks", []) if isinstance(handler, dict)
-            ) for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop"))
+                if event != "PreToolUse" or entry.get("matcher") == adapter["QUESTION_MATCHER"]
+            ) for event in adapter["HOOK_EVENTS"])
         except Exception:
             pass
     print(f"- OpenAI Codex:      {'[OK] Da tich hop hook' if codex_ok else '[-] Chua cau hinh'}")
@@ -480,6 +482,48 @@ def cmd_doctor():
     return 0 if issues == 0 else 1
 
 
+def setup_codex_hooks(codex_dir):
+    codex_hooks_file = codex_dir / "hooks.json"
+    codex_script = codex_dir / "notify.py"
+    import runpy
+    codex_adapter = runpy.run_path(str(codex_script)) if codex_script.exists() else {}
+    if "install_notifier_hooks" not in codex_adapter:
+        print("[ERROR] Update the Codex notification adapter before running setup-hooks.")
+        return False
+    try:
+        codex_adapter["remove_legacy_notify"](str(codex_dir / "config.toml"))
+    except Exception:
+        pass
+
+    data_hooks = {"description": "Desktop notifications for Codex", "hooks": {}}
+    if codex_hooks_file.exists():
+        try:
+            data_hooks = json.loads(codex_hooks_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if not isinstance(data_hooks, dict):
+        data_hooks = {"description": "Desktop notifications for Codex", "hooks": {}}
+    if "hooks" not in data_hooks or not isinstance(data_hooks["hooks"], dict):
+        data_hooks["hooks"] = {}
+
+    codex_cmd = f"{sys.executable} \"{codex_script}\"" if IS_WINDOWS else f"/usr/bin/python3 {codex_script}"
+    perm_h = {
+        "hooks": [
+            {
+                "type": "command",
+                "command": codex_cmd,
+                "timeout": 5,
+                "statusMessage": "Sending Windows notification" if IS_WINDOWS else "Sending Ubuntu notification"
+            }
+        ]
+    }
+    codex_adapter["install_notifier_hooks"](data_hooks["hooks"], perm_h)
+    with open(codex_hooks_file, "w", encoding="utf-8") as f:
+        json.dump(data_hooks, f, indent=2)
+    print("- OpenAI Codex:      [OK] Da tich hop hook")
+    return True
+
+
 def cmd_setup_hooks():
     """Configures lifecycle notification hooks for Claude Code, Antigravity, and Codex."""
     print("=" * 60)
@@ -565,57 +609,7 @@ def cmd_setup_hooks():
     print("- Claude Code:       [OK] Da tich hop hook")
 
     # 3. Configure Codex (~/.codex/hooks.json & ~/.codex/config.toml)
-    codex_hooks_file = codex_dir / "hooks.json"
-    codex_script = codex_dir / "notify.py"
-    if codex_script.exists():
-        try:
-            import runpy
-            runpy.run_path(str(codex_script))["remove_legacy_notify"](str(codex_dir / "config.toml"))
-        except Exception:
-            pass
-
-    data_hooks = {"description": "Desktop notifications for Codex", "hooks": {}}
-    if codex_hooks_file.exists():
-        try:
-            data_hooks = json.loads(codex_hooks_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    if not isinstance(data_hooks, dict):
-        data_hooks = {"description": "Desktop notifications for Codex", "hooks": {}}
-    if "hooks" not in data_hooks or not isinstance(data_hooks["hooks"], dict):
-        data_hooks["hooks"] = {}
-
-    codex_cmd = f"{sys.executable} \"{codex_script}\"" if IS_WINDOWS else f"/usr/bin/python3 {codex_script}"
-    perm_h = {
-        "hooks": [
-            {
-                "type": "command",
-                "command": codex_cmd,
-                "timeout": 5,
-                "statusMessage": "Sending notification"
-            }
-        ]
-    }
-    for event_name in ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop"):
-        existing = data_hooks["hooks"].get(event_name, [])
-        if not isinstance(existing, list):
-            existing = []
-        clean_hooks = None
-        if codex_script.exists():
-            try:
-                import runpy
-                clean_hooks = runpy.run_path(str(codex_script)).get("remove_notifier_hooks")
-            except Exception:
-                pass
-        if clean_hooks:
-            filtered = clean_hooks(existing)
-        else:
-            filtered = [item for item in existing if "notify.py" not in json.dumps(item)]
-        filtered.append(perm_h)
-        data_hooks["hooks"][event_name] = filtered
-    with open(codex_hooks_file, "w", encoding="utf-8") as f:
-        json.dump(data_hooks, f, indent=2)
-    print("- OpenAI Codex:      [OK] Da tich hop hook")
+    codex_ok = setup_codex_hooks(codex_dir)
 
     # 4. Configure Google Antigravity & Antigravity CLI
     antigravity_script = gemini_hooks_dir / ("notify-antigravity.py" if IS_WINDOWS else "notify-antigravity.sh")
@@ -683,6 +677,8 @@ def cmd_setup_hooks():
             pass
 
     print("=" * 60)
+    if not codex_ok:
+        return 1
     print("Cai dat va tich hop hook thanh cong!")
     return 0
 

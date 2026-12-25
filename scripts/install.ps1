@@ -167,7 +167,8 @@ codex_cfg = user_home / ".codex" / "config.toml"
 codex_script = user_home / ".codex" / "notify.py"
 try:
     import runpy
-    runpy.run_path(str(codex_script))["remove_legacy_notify"](codex_cfg)
+    codex_adapter = runpy.run_path(str(codex_script))
+    codex_adapter["remove_legacy_notify"](codex_cfg)
     print("- Merged Codex config.toml")
 except Exception as e:
     print(f"- [WARN] Codex config.toml error: {e}")
@@ -193,15 +194,7 @@ try:
             }
         ]
     }
-    for event_name in ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop"):
-        existing = data_hooks["hooks"].get(event_name, [])
-        if not isinstance(existing, list):
-            existing = []
-        import runpy
-        clean_hooks = runpy.run_path(str(codex_script))["remove_notifier_hooks"]
-        filtered = clean_hooks(existing)
-        filtered.append(perm_h)
-        data_hooks["hooks"][event_name] = filtered
+    codex_adapter["install_notifier_hooks"](data_hooks["hooks"], perm_h)
 
     with open(codex_hooks, "w", encoding="utf-8") as f:
         json.dump(data_hooks, f, indent=2)

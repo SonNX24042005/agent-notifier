@@ -174,6 +174,25 @@ def remove_notifier_hooks(entries):
     return cleaned
 
 
+QUESTION_MATCHER = r"^request_user_input(_async)?$"
+HOOK_EVENTS = ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
+
+
+def install_notifier_hooks(hooks, group):
+    """Keep unrelated handlers and restrict tool notifications to questions."""
+    for event in HOOK_EVENTS:
+        entry = {**group, "matcher": QUESTION_MATCHER} if event == "PreToolUse" else group
+        existing = hooks.get(event, [])
+        others = remove_notifier_hooks(existing)
+        # Preserve existing indices used by Codex to track trusted hooks.
+        if isinstance(existing, list) and entry in existing:
+            without_entry = existing.copy()
+            without_entry.remove(entry)
+            if without_entry == others:
+                continue
+        hooks[event] = [*others, entry]
+
+
 def configure_terminal_notifications(restore=False):
     """Manage only the terminal notification setting, preserving its original line."""
     from pathlib import Path
@@ -299,6 +318,34 @@ def handle_hook(payload):
             # exist. A detached capture can run after the hook launcher exits.
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            creationflags=creationflags, timeout=4, check=False)
+        return
+
+    if event == "PreToolUse":
+        if not re.fullmatch(QUESTION_MATCHER, payload.get("tool_name") or ""):
+            return
+        data = payload.get("tool_input")
+        questions = data.get("questions") if isinstance(data, dict) else None
+        if not isinstance(questions, list):
+            return
+        texts = []
+        for item in questions:
+            if isinstance(item, dict):
+                text = item.get("question") or item.get("title")
+                if isinstance(text, str) and text.strip():
+                    texts.append(clean_text(text))
+        if not texts:
+            return
+        call_id = payload.get("tool_use_id")
+        send_notification(
+            "Codex đang chờ bạn trả lời",
+            " | ".join(texts),
+            urgency="critical",
+            sound_path=SOUND_WARNING,
+            session_id=session_id,
+            event_type="question",
+            event_id=f"codex:{session_id}:question:{call_id}" if session_id and call_id else "",
+            project_hint=payload_project_hint(payload),
+        )
         return
 
     if event == "PermissionRequest":

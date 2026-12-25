@@ -175,7 +175,8 @@ if os.path.exists(claude_path):
 # 2. Codex (~/.codex/config.toml & ~/.codex/hooks.json)
 codex_cfg = os.path.join(USER_HOME, ".codex", "config.toml")
 import runpy
-runpy.run_path(os.path.join(USER_HOME, ".codex", "notify.py"))["remove_legacy_notify"](codex_cfg)
+codex_adapter = runpy.run_path(os.path.join(USER_HOME, ".codex", "notify.py"))
+codex_adapter["remove_legacy_notify"](codex_cfg)
 
 codex_hooks = os.path.join(USER_HOME, ".codex", "hooks.json")
 data_hooks = {"description": "Ubuntu desktop notifications for Codex", "hooks": {}}
@@ -200,15 +201,7 @@ perm_h = {
         }
     ]
 }
-for event_name in ("PermissionRequest", "SessionStart", "UserPromptSubmit", "Stop"):
-    existing = data_hooks["hooks"].get(event_name, [])
-    if not isinstance(existing, list):
-        existing = []
-    import runpy
-    clean_hooks = runpy.run_path(os.path.join(USER_HOME, ".codex", "notify.py"))["remove_notifier_hooks"]
-    filtered = clean_hooks(existing)
-    filtered.append(perm_h)
-    data_hooks["hooks"][event_name] = filtered
+codex_adapter["install_notifier_hooks"](data_hooks["hooks"], perm_h)
 
 with open(codex_hooks, "w") as f:
     json.dump(data_hooks, f, indent=2)

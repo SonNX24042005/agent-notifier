@@ -20,6 +20,9 @@ _XCB_STATE = {"pid": 0, "display": "", "conn": None, "root": 0, "atoms": {}}
 _SNAP_LOCK = threading.Lock()
 _SNAP_STATE = {"ts": 0.0, "data": None}
 
+POPUP_PROPERTY = "_AI_AGENT_NOTIFIER_POPUP"
+FOCUS_PROPERTY = "_AI_AGENT_NOTIFIER_FOCUS"
+
 _XCB_ATOM_NAMES = (
     b"_NET_ACTIVE_WINDOW",
     b"_NET_CLIENT_LIST",
@@ -32,6 +35,8 @@ _XCB_ATOM_NAMES = (
     b"_NET_WM_DESKTOP",
     b"WM_CLIENT_MACHINE",
     b"_AI_AGENT_NOTIFIER_WINDOW_TOKEN",
+    POPUP_PROPERTY.encode(),
+    FOCUS_PROPERTY.encode(),
     b"STRING",
 )
 
@@ -336,6 +341,53 @@ def xcb_snapshot():
             _xcb_reset_locked(xcb)
             return None
         return {"active_window": active_wid, "windows": windows}
+
+
+def request_forwarded_popup_focus(timeout=3.0):
+    """Ask the frontmost forwarded banner to run its own focus action.
+
+    Return None for local queue handling. Only the host can verify the target
+    and consume its queue item, so wait for the requested banner to close.
+    """
+    with _XCB_LOCK:
+        ctx = _xcb_ensure_locked()
+        if not ctx:
+            return None
+        xcb, libc, conn, root, atoms = ctx
+        marker = atoms[POPUP_PROPERTY.encode()]
+        for name in (b"_NET_CLIENT_LIST_STACKING", b"_NET_CLIENT_LIST"):
+            cookie = xcb.xcb_get_property(conn, 0, root, atoms[name], 0, 0, 4096)
+            fmt, windows = _xcb_unpack_prop(xcb, libc, conn, cookie)
+            if fmt == 32 and windows:
+                break
+        else:
+            return None
+
+        # Read just our marker in one batch, top to bottom. Multiple monitors
+        # can show the same notification, but only one should receive a request.
+        def read_marker(wid):
+            return xcb.xcb_get_property(conn, 0, wid, marker, 0, 0, 4)
+
+        requests = [(wid, read_marker(wid)) for wid in reversed(windows) if wid]
+        banners = [(wid, _xcb_unpack_prop(xcb, libc, conn, ck)) for wid, ck in requests]
+        for wid, prop in banners:
+            if prop == (8, b"local"):
+                return None
+            if prop == (8, b"forwarded"):
+                xcb.xcb_change_property(conn, 0, wid, atoms[FOCUS_PROPERTY.encode()],
+                                        atoms[b"STRING"], 8, 1, b"1")
+                if xcb.xcb_flush(conn) <= 0:
+                    return False
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    fmt, _ = _xcb_unpack_prop(xcb, libc, conn, read_marker(wid))
+                    if xcb.xcb_connection_has_error(conn):
+                        return False
+                    if not fmt:
+                        return True
+                return False
+    return None
 
 
 def xcb_set_token(wid_int, token_str):

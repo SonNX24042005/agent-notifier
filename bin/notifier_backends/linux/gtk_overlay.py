@@ -4,7 +4,7 @@ import os
 import re
 import sys
 
-from . import get_display_backend, get_gdk_backends
+from . import get_display_backend, get_gdk_backends, x11
 
 
 def initialize_gtk(environ=None):
@@ -255,6 +255,8 @@ def show_popup(engine, app_name, title, message, questions_json="", target_windo
                     win.set_visual(visual)
             win.set_role("notification-popup")
             backend.configure_window(win, Gdk)
+            if backend is x11:
+                x11.register_popup_focus(win, Gdk, engine.is_remote_x11_session(), handle_focus_and_close)
             if can_place_windows:
                 init_x, init_y = engine.calculate_overlay_placement(geo_dict, win_width, 96, top_margin=30)
                 win.move(init_x, init_y)
@@ -395,6 +397,9 @@ def show_popup(engine, app_name, title, message, questions_json="", target_windo
                 )
 
             def on_key_press(w, event):
+                if event.keyval in (Gdk.KEY_q, Gdk.KEY_Q) and event.state & Gdk.ModifierType.MOD1_MASK:
+                    handle_focus_and_close()
+                    return True
                 if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space, Gdk.KEY_f, Gdk.KEY_F, Gdk.KEY_y, Gdk.KEY_Y):
                     handle_focus_and_close()
                     return True
